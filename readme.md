@@ -1,1 +1,1 @@
-# Spike AI BuildX (AI × Software Challenge)
+# Spike AI BuildX (AI × Software Challenge):
