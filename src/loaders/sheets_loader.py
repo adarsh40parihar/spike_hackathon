@@ -1,120 +1,135 @@
-"""
-Google Sheets Loader - Dynamic with GCP Credentials
-Loads data from Google Sheets using Service Account credentials
-"""
-
+import requests
 import pandas as pd
-import gspread
-from google.oauth2.service_account import Credentials
-from typing import List, Optional
 import re
-
+from typing import List, Dict, Optional
+import json
 
 class GoogleSheetsLoader:
-    """Dynamic Google Sheets loader using GCP credentials."""
-    
-    def __init__(self, credentials_path: str = "credentials.json"):
-        self.credentials_path = credentials_path
-        self.client: Optional[gspread.Client] = None
-        self.spreadsheet: Optional[gspread.Spreadsheet] = None
-        self._sheet_names: List[str] = []
-        self._worksheets: dict = {}
-    
-    def _authenticate(self) -> None:
-        """Authenticate with Google Sheets API using service account."""
-        try:
-            scopes = [
-                'https://www.googleapis.com/auth/spreadsheets.readonly',
-                'https://www.googleapis.com/auth/drive.readonly'
-            ]
-            creds = Credentials.from_service_account_file(
-                self.credentials_path,
-                scopes=scopes
-            )
-            self.client = gspread.authorize(creds)
-            print(f"✓ Authenticated with Google Sheets API")
-        except Exception as e:
-            print(f"✗ Authentication failed: {e}")
-            raise
-    
+    """
+    Google Sheets loader using requests + Sheets API v4 (READ-ONLY).
+    Works for PUBLIC spreadsheets.
+    """
+
+    def __init__(self, api_key: str):
+        if not api_key:
+            raise ValueError("Google Sheets API key is required")
+
+        self.api_key = api_key
+        self.spreadsheet_id: Optional[str] = None
+        self.sheet_map: Dict[str, int] = {}
+
+    # --------------------------------------------------
+    # Public API
+    # --------------------------------------------------
+
     def load_spreadsheet(self, url: str) -> None:
-        """Load spreadsheet by URL and discover all sheets dynamically."""
-        if not self.client:
-            self._authenticate()
-        
-        sheet_id = self._extract_sheet_id(url)
-        
-        try:
-            self.spreadsheet = self.client.open_by_key(sheet_id)
-            print(f"✓ Opened spreadsheet: {self.spreadsheet.title}")
-            self._discover_sheets()
-        except Exception as e:
-            print(f"✗ Failed to open spreadsheet: {e}")
-            raise
-    
-    def _extract_sheet_id(self, url: str) -> str:
-        """Extract sheet ID from URL."""
-        match = re.search(r'/spreadsheets/d/([a-zA-Z0-9-_]+)', url)
-        if match:
-            return match.group(1)
-        raise ValueError(f"Invalid Google Sheets URL: {url}")
-    
-    def _discover_sheets(self) -> None:
-        """Dynamically discover ALL worksheets from spreadsheet using gspread."""
-        print(f"Discovering sheets dynamically...")
-        
-        try:
-            # Get all worksheets directly from API
-            worksheets = self.spreadsheet.worksheets()
-            
-            print(f"  Found {len(worksheets)} total sheets")
-            
-            for ws in worksheets:
-                sheet_name = ws.title
-                self._sheet_names.append(sheet_name)
-                self._worksheets[sheet_name] = ws
-                print(f"    ✓ {sheet_name} ({ws.row_count} rows, {ws.col_count} cols)")
-            
-            print(f"  ✓ Discovered {len(self._sheet_names)} sheets dynamically")
-            
-        except Exception as e:
-            print(f"  ✗ Failed to discover sheets: {e}")
-            raise
-    
+        self.spreadsheet_id = self._extract_sheet_id(url)
+        self.sheet_map = self._discover_sheets()
+
     def get_worksheet_names(self) -> List[str]:
-        """Return list of available sheet names."""
-        return self._sheet_names
-    
-    def load_worksheet(self, name: str, force_refresh: bool = False) -> pd.DataFrame:
-        """Load a worksheet as DataFrame using gspread."""
-        try:
-            # Get worksheet from cache or spreadsheet
-            if name in self._worksheets:
-                worksheet = self._worksheets[name]
-            else:
-                worksheet = self.spreadsheet.worksheet(name)
-                self._worksheets[name] = worksheet
-            
-            # Get all values and convert to DataFrame
-            data = worksheet.get_all_values()
-            
-            if not data:
-                return pd.DataFrame()
-            
-            # First row is headers
-            headers = data[0]
-            rows = data[1:]
-            
-            df = pd.DataFrame(rows, columns=headers)
-            
-            # Convert numeric columns
-            for col in df.columns:
-                try:
-                    df[col] = pd.to_numeric(df[col], errors='coerce')  # type: ignore
-                except:
-                    pass
-            
-            return df
-            
-        except Exception as e:
-            raise ValueError(f"Could not load sheet '{name}': {e}")
+        return list(self.sheet_map.keys())
+
+    def load_worksheet(self, sheet_name: str) -> pd.DataFrame:
+        if sheet_name not in self.sheet_map:
+            raise ValueError(f"Sheet '{sheet_name}' not found")
+
+        sheet_id = self.sheet_map[sheet_name]
+        rows = self._fetch_sheet_rows(sheet_id)
+        if not rows or len(rows) < 2:
+            return pd.DataFrame()
+
+        return self._parse_rows(rows)
+
+    # --------------------------------------------------
+    # Internal helpers
+    # --------------------------------------------------
+
+    def _extract_sheet_id(self, url: str) -> str:
+        match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
+        if not match:
+            raise ValueError("Invalid Google Sheets URL")
+        return match.group(1)
+
+    # ------------------ IMPORTANT FIX ------------------
+
+    def _discover_sheets(self) -> Dict[str, int]:
+        """
+        Fetch REAL sheet names using Sheets API metadata.
+        """
+        url = (
+            f"https://sheets.googleapis.com/v4/spreadsheets/"
+            f"{self.spreadsheet_id}?key={self.api_key}"
+        )
+
+        res = requests.get(url, timeout=15)
+        res.raise_for_status()
+        data = res.json()
+
+        sheet_map = {}
+        for s in data.get("sheets", []):
+            props = s.get("properties", {})
+            sheet_map[props["title"]] = props["sheetId"]
+
+        return sheet_map
+
+    def _fetch_sheet_rows(self, sheet_id: int) -> List[List[str]]:
+        """
+        Fetch values via Visualization API (fast + public).
+        """
+        url = (
+            f"https://docs.google.com/spreadsheets/d/"
+            f"{self.spreadsheet_id}/gviz/tq"
+            f"?gid={sheet_id}&tqx=out:json"
+        )
+        res = requests.get(url, timeout=15)
+        res.raise_for_status()
+        payload = self._clean_gviz_json(res.text)
+        return self._extract_rows(payload)
+
+    def _clean_gviz_json(self, text: str) -> Dict:
+        """
+        Extract and parse JSON from Google Visualization response safely.
+        """
+        match = re.search(r"setResponse\((.*)\);", text, re.S)
+        if not match:
+            raise ValueError("Invalid gviz response")
+
+        json_text = match.group(1)
+        return json.loads(json_text)
+
+    def _extract_rows(self, payload: Dict) -> List[List[str]]:
+        table = payload.get("table", {})
+        cols = table.get("cols", [])
+        rows = table.get("rows", [])
+
+        headers = []
+        for i, c in enumerate(cols):
+            label = c.get("label", "").strip()
+            headers.append(label if label else f"column_{i}")
+
+        data = []
+        for r in rows:
+            row = []
+            for c in r.get("c", []):
+                row.append("" if c is None else c.get("v", ""))
+            data.append(row)
+
+        return [headers] + data
+
+    # ------------------ PARSING ------------------
+
+    def _parse_rows(self, rows: List[List[str]]) -> pd.DataFrame:
+        max_cols = max(len(r) for r in rows)
+        normalized = [r + [""] * (max_cols - len(r)) for r in rows]
+
+        headers = [
+            h.strip().replace("\n", " ").replace("  ", " ")
+            for h in normalized[0]
+        ]
+
+        df = pd.DataFrame(normalized[1:], columns=headers)
+
+        # Drop empty rows
+        df = df[(df != "").any(axis=1)]
+
+        return df.reset_index(drop=True)

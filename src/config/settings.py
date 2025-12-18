@@ -36,6 +36,11 @@ class Settings(BaseSettings):
         default="https://docs.google.com/spreadsheets/d/1zzf4ax_H2WiTBVrJigGjF2Q3Yz-qy2qMCbAMKvl6VEE/edit",
         description="URL of SEO data Google Sheet"
     )
+
+    google_sheets_api_key: Optional[str] = Field(
+        default=None,
+        description="Google Sheets API key (required to discover real sheet names)"
+    )
     
     # LiteLLM Configuration
     litellm_base_url: str = Field(

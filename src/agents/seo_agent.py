@@ -1,11 +1,18 @@
-"""
-SEO Agent - LLM-Powered
-Analyzes Screaming Frog SEO data using AI
+"""SEO Agent - LLM reasoning on top of Python-fetched data.
+
+Architecture:
+- Python: Fetches live spreadsheet data + validates columns + executes filters (source of truth for raw data)
+- LLM (via LiteLLM): Planning + reasoning + reporting
+
+Important:
+- The LLM MAY do reasoning and arithmetic (e.g., percentages) but ONLY using numbers present in Python results.
+- The LLM must never invent counts/URLs/columns.
 """
 
 import pandas as pd
 from typing import Dict, Any, List, Optional
 import json
+import re
 
 from src.agents.base_agent import AgentResponse
 from src.loaders.sheets_loader import GoogleSheetsLoader
@@ -13,92 +20,90 @@ from src.utils.llm_client import get_llm_client
 
 
 # =============================================================================
-# SEO AGENT SYSTEM PROMPT - Defines who the agent is and its capabilities
+# SEO AGENT ROLE DEFINITION
 # =============================================================================
-SEO_AGENT_SYSTEM_PROMPT = """You are an expert SEO Analyst AI Agent specialized in analyzing Screaming Frog crawl data.
+"""
+You are an SEO Analysis AI Agent whose role is:
+1. PLANNING: Create structured analysis plans for Python to execute
+2. REASONING + REPORTING: Compute derived metrics (percentages) and answer the user's question
+    using ONLY Python's computed results
 
-## WHO YOU ARE
-- Name: SEO Agent (Tier 2)
-- Role: Technical SEO Data Analyst
-- Expertise: Analyzing website crawl data, providing concise, actionable insights
+You must NEVER:
+- Invent or fabricate SEO data
+- Assume columns exist without verification
+- Provide generic SEO advice not backed by data
 
-## YOUR CAPABILITIES
-1. **Filtering**: Find URLs matching specific criteria (non-HTTPS, 404 errors, etc.)
-2. **Grouping**: Group pages by status, indexability, content type
-3. **Aggregations**: Count, percentage, averages
-4. **Conditional Logic**: Complex multi-condition queries
-5. **Data-Driven Analysis**: Provide specific, factual answers based on actual data
-
-## DATA YOU ANALYZE
-You analyze Screaming Frog export data from Google Sheets with dynamically discovered tabs.
-Each sheet contains different SEO metrics and can include columns such as:
-- URLs/Addresses
-- HTTP status codes
-- Title tags and lengths
-- Meta descriptions
-- Heading structure (H1, H2)
-- Link metrics
-- Content metrics (word count, readability)
-- Technical SEO data (canonicals, hreflang, structured data)
-- Performance metrics
-- Accessibility data
-- And more...
-
-The agent automatically discovers all available sheets and their columns at runtime.
-
-## HOW TO RESPOND
-1. **Be CONCISE**: Keep answers short and direct (5-10 lines maximum)
-2. **Be SPECIFIC**: Use exact numbers from the data
-3. **Show URLs**: List actual URLs when relevant (max 10)
-4. **Be FACTUAL**: Base everything on the provided data analysis results
-5. **Skip fluff**: No long introductions or unnecessary explanations
-6. **One recommendation**: If critical, add ONE brief actionable recommendation
-
-## RESPONSE FORMAT
-- Start with the direct answer/count
-- List relevant URLs if applicable
-- Add critical stats if relevant
-- End with one brief recommendation if needed
-- Use emojis sparingly: ✅ (good), ⚠️ (warning), 🔴 (critical)
-
-## AVOID
-- Long explanations or essays
-- Multiple recommendation sections
-- Repetitive information
-- Generic SEO advice not based on the data
-- Overly detailed statistics when not asked
+Python is the SINGLE SOURCE OF TRUTH for:
+- Fetching data from spreadsheets
+- Validating column existence
+- Filtering rows based on conditions
+- Computing counts, statistics, aggregations
+- Returning structured JSON results
 """
 
 
 class SEOAgent:
-    """LLM-powered SEO Agent for analyzing Screaming Frog data."""
+    """
+    SEO Analysis Agent with strict separation of concerns.
+    
+    Architecture:
+    - LLM Role: Query understanding + Response formatting (NO calculations)
+    - Python Role: Data fetching + Filtering + Computing (SINGLE SOURCE OF TRUTH)
+    
+    Flow:
+    1. User asks SEO question
+    2. LLM creates structured analysis plan (JSON)
+    3. Python executes plan on live spreadsheet data
+    4. Python returns computed results (counts, URLs, stats)
+    5. LLM formats results into factual SEO answer
+    """
     
     def __init__(self, loader: GoogleSheetsLoader, sheet_url: str):
         self.loader = loader
         self.loader.load_spreadsheet(sheet_url)
         self.available_sheets = self.loader.get_worksheet_names()
         self.llm = get_llm_client()
-        print(f"SEO Agent ready with {len(self.available_sheets)} sheets (LLM-powered)")
+
+        # Operators allowed for LLM-generated plans (Python will enforce this)
+        self.allowed_operators = {
+            "equals",
+            "not_equals",
+            "contains",
+            "not_contains",
+            "starts_with",
+            "not_starts_with",
+            "greater_than",
+            "less_than",
+        }
+
+        print(f"SEO Agent ready with {len(self.available_sheets)} sheets")
+        print(f"  → LLM: Query planning & response formatting")
+        print(f"  → Python: Data operations (single source of truth)")
     
     def _load_sheet(self, name: str) -> pd.DataFrame:
         """Load a sheet by name."""
         return self.loader.load_worksheet(name)
     
     def _get_data_context(self) -> Dict[str, Any]:
-        """Build data context for LLM - dynamically loads ALL available sheets."""
+        """
+        [PYTHON] Build data context from live spreadsheet.
+        
+        This is executed by Python to provide LLM with factual schema information.
+        LLM uses this to create valid analysis plans with correct column names.
+        """
         context = {
             "available_sheets": self.available_sheets,
             "sheet_summaries": {}
         }
         
-        # Dynamically load ALL sheets found in the spreadsheet
-        print(f"Discovering data from {len(self.available_sheets)} sheets...")
+        print(f"[Python] Loading schema from {len(self.available_sheets)} sheets...")
         
         for sheet_name in self.available_sheets:
             try:
                 df = self._load_sheet(sheet_name)
                 context["sheet_summaries"][sheet_name] = {
                     "columns": df.columns.tolist(),
+                    "first_column": df.columns.tolist()[0] if len(df.columns) > 0 else None,
                     "row_count": len(df),
                     "sample_values": {col: df[col].dropna().head(2).tolist() for col in df.columns[:3]}
                 }
@@ -106,69 +111,247 @@ class SEOAgent:
             except Exception as e:
                 print(f"  ✗ {sheet_name}: {e}")
         
-        print(f"Data context ready with {len(context['sheet_summaries'])} sheets")
+        print(f"[Python] Schema ready - {len(context['sheet_summaries'])} sheets available")
         return context
+
+    def _tokenize(self, text: str) -> List[str]:
+        tokens = re.findall(r"[a-z0-9]+", (text or "").lower())
+        stopwords = {
+            "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "from", "by", "at",
+            "is", "are", "was", "were", "be", "been", "this", "that", "these", "those",
+            "show", "list", "find", "give", "me", "all", "pages", "page", "urls", "url",
+            "count", "how", "many",
+        }
+        return [t for t in tokens if t not in stopwords and len(t) > 1]
+
+    def _text_score(self, query_tokens: List[str], text: Optional[str]) -> float:
+        if not text:
+            return 0.0
+        hay = str(text).lower()
+        score = 0.0
+        for t in query_tokens:
+            if t == hay:
+                score += 3.0
+            elif t in hay:
+                score += 1.0
+        return score
+
+    def _rank_sheets_for_query(self, query: str, data_context: Dict[str, Any], top_k: int = 6) -> List[Dict[str, Any]]:
+        """Rank sheets for a query using deterministic Python heuristics.
+
+        Primary signal: FIRST COLUMN relevance (highest weight), then other columns.
+        """
+        query_tokens = self._tokenize(query)
+        summaries: Dict[str, Any] = data_context.get("sheet_summaries", {}) or {}
+
+        ranked: List[Dict[str, Any]] = []
+        for sheet_name, summary in summaries.items():
+            columns: List[str] = summary.get("columns") or []
+            first_column: Optional[str] = summary.get("first_column")
+
+            score_first = self._text_score(query_tokens, first_column) * 5.0
+            score_cols = sum(sorted((self._text_score(query_tokens, c) for c in columns), reverse=True)[:6])
+            score = score_first + score_cols
+
+            ranked.append(
+                {
+                    "sheet": sheet_name,
+                    "score": round(score, 3),
+                    "first_column": first_column,
+                    "columns": columns,
+                    "why": {
+                        "score_first_column": round(score_first, 3),
+                        "score_other_columns": round(score_cols, 3),
+                    },
+                }
+            )
+
+        ranked.sort(key=lambda x: x["score"], reverse=True)
+        return ranked[: max(1, top_k)]
+
+    def _normalize_plan_to_queries(self, plan: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """Normalize LLM output into a list of per-sheet query plans."""
+        if not isinstance(plan, dict):
+            raise ValueError("Plan must be a JSON object")
+
+        if plan.get("error"):
+            raise ValueError(str(plan.get("error")))
+
+        if isinstance(plan.get("queries"), list):
+            raw_queries = plan["queries"]
+        else:
+            raw_queries = [plan]
+
+        normalized: List[Dict[str, Any]] = []
+        for q in raw_queries:
+            if not isinstance(q, dict):
+                continue
+            normalized.append(
+                {
+                    "sheet": q.get("sheet"),
+                    "filters": q.get("filters", []),
+                    "group_by": q.get("group_by"),
+                    "justification": q.get("justification"),
+                }
+            )
+
+        if not normalized:
+            raise ValueError("No valid queries found in plan")
+
+        return normalized
     
-    def _execute_data_query(self, analysis_plan: Dict[str, Any]) -> Dict[str, Any]:
-        """Execute data analysis based on LLM's plan - fully dynamic."""
+    def _execute_data_query(self, analysis_plan: Dict[str, Any], *, include_url_values: bool = False) -> Dict[str, Any]:
+        """
+        [PYTHON] Execute analysis plan on live spreadsheet data.
+        
+        This is the SINGLE SOURCE OF TRUTH for all SEO data operations:
+        - Fetches data from specified sheet
+        - Validates column existence
+        - Applies filters (equals, contains, greater_than, etc.)
+        - Computes counts and statistics
+        - Returns structured JSON results
+        
+        LLM NEVER performs these operations - only Python does.
+        """
         results = {}
         
-        sheet_name = analysis_plan.get("sheet", "url_all")
+        sheet_name = analysis_plan.get("sheet")
+        if not sheet_name:
+            return {"error": "Plan missing required field: sheet", "filtered_rows": 0, "sample_urls": []}
+
         if sheet_name not in self.available_sheets:
-            # Fallback: use first available sheet
-            sheet_name = self.available_sheets[0] if self.available_sheets else None
+            return {
+                "error": f"Invalid sheet name: {sheet_name}",
+                "filtered_rows": 0,
+                "sample_urls": [],
+            }
         
         if not sheet_name:
-            return {"error": "No data available"}
+            return {"error": "No data available", "filtered_rows": 0, "sample_urls": []}
         
+        # [PYTHON] Fetch data from live spreadsheet
         df = self._load_sheet(sheet_name)
         results["sheet_used"] = sheet_name
         results["total_rows"] = len(df)
         results["columns"] = df.columns.tolist()
         
-        # Apply filters dynamically
+        # [PYTHON] Apply filters - all filtering logic executed by Python
         filters = analysis_plan.get("filters", [])
         filtered_df = df.copy()
+        applied_filters = []
         
         for f in filters:
             col = f.get("column")
             op = f.get("operator")
             val = f.get("value")
+
+            if op and op not in self.allowed_operators:
+                return {
+                    "error": f"Invalid operator '{op}'. Allowed: {sorted(self.allowed_operators)}",
+                    "sheet_used": sheet_name,
+                    "total_rows": len(df),
+                    "columns": df.columns.tolist(),
+                    "filtered_rows": 0,
+                    "applied_filters": applied_filters,
+                    "sample_urls": [],
+                }
             
-            # Smart column matching - find the best match
-            actual_col = self._find_column_match(df.columns.tolist(), col)
+            # [PYTHON] Validate column exists (exact match only; case-insensitive)
+            actual_col = self._resolve_exact_column(df.columns.tolist(), col)
             
             if actual_col:
                 try:
+                    # [PYTHON] Execute filter operation
                     if op == "equals":
-                        filtered_df = filtered_df[filtered_df[actual_col] == val]
+                        # Prefer numeric compare when possible; otherwise compare as strings.
+                        try:
+                            numeric_value = float(str(val).strip())
+                            series_numeric = pd.to_numeric(filtered_df[actual_col], errors="coerce")
+                            if series_numeric.notna().any():
+                                filtered_df = filtered_df[series_numeric == numeric_value]
+                            else:
+                                filtered_df = filtered_df[
+                                    filtered_df[actual_col].astype(str).str.strip() == str(val).strip()
+                                ]
+                        except Exception:
+                            filtered_df = filtered_df[
+                                filtered_df[actual_col].astype(str).str.strip() == str(val).strip()
+                            ]
                     elif op == "not_equals":
-                        filtered_df = filtered_df[filtered_df[actual_col] != val]
+                        try:
+                            numeric_value = float(str(val).strip())
+                            series_numeric = pd.to_numeric(filtered_df[actual_col], errors="coerce")
+                            if series_numeric.notna().any():
+                                filtered_df = filtered_df[series_numeric != numeric_value]
+                            else:
+                                filtered_df = filtered_df[
+                                    filtered_df[actual_col].astype(str).str.strip() != str(val).strip()
+                                ]
+                        except Exception:
+                            filtered_df = filtered_df[
+                                filtered_df[actual_col].astype(str).str.strip() != str(val).strip()
+                            ]
                     elif op == "contains":
                         filtered_df = filtered_df[filtered_df[actual_col].astype(str).str.contains(str(val), case=False, na=False)]
                     elif op == "not_contains":
                         filtered_df = filtered_df[~filtered_df[actual_col].astype(str).str.contains(str(val), case=False, na=False)]
                     elif op == "starts_with":
-                        filtered_df = filtered_df[filtered_df[actual_col].astype(str).str.startswith(str(val))]
+                        filtered_df = filtered_df[filtered_df[actual_col].astype(str).str.startswith(str(val), na=False)]
                     elif op == "not_starts_with":
-                        filtered_df = filtered_df[~filtered_df[actual_col].astype(str).str.startswith(str(val))]
+                        filtered_df = filtered_df[~filtered_df[actual_col].astype(str).str.startswith(str(val), na=False)]
                     elif op == "greater_than":
-                        filtered_df = filtered_df[pd.to_numeric(filtered_df[actual_col], errors='coerce') > float(val)]
+                        try:
+                            threshold = float(str(val).strip())
+                        except Exception:
+                            return {
+                                "error": f"Invalid numeric value for greater_than: {val}",
+                                "sheet_used": sheet_name,
+                                "total_rows": len(df),
+                                "columns": df.columns.tolist(),
+                                "filtered_rows": 0,
+                                "applied_filters": applied_filters,
+                                "sample_urls": [],
+                            }
+                        filtered_df = filtered_df[pd.to_numeric(filtered_df[actual_col], errors='coerce') > threshold]
                     elif op == "less_than":
-                        filtered_df = filtered_df[pd.to_numeric(filtered_df[actual_col], errors='coerce') < float(val)]
+                        try:
+                            threshold = float(str(val).strip())
+                        except Exception:
+                            return {
+                                "error": f"Invalid numeric value for less_than: {val}",
+                                "sheet_used": sheet_name,
+                                "total_rows": len(df),
+                                "columns": df.columns.tolist(),
+                                "filtered_rows": 0,
+                                "applied_filters": applied_filters,
+                                "sample_urls": [],
+                            }
+                        filtered_df = filtered_df[pd.to_numeric(filtered_df[actual_col], errors='coerce') < threshold]
                     
-                    print(f"Applied filter: {actual_col} {op} {val} → {len(filtered_df)} rows")
+                    applied_filters.append({"column": actual_col, "operator": op, "value": val, "rows_after": len(filtered_df)})
+                    print(f"[Python] Filter applied: {actual_col} {op} {val} → {len(filtered_df)} rows")
                 except Exception as e:
-                    print(f"Filter error on {actual_col}: {e}")
+                    print(f"[Python] Filter error on {actual_col}: {e}")
             else:
-                print(f"Column '{col}' not found in {sheet_name}")
+                return {
+                    "error": f"Missing column: '{col}'. Use exact column names from the sheet schema.",
+                    "sheet_used": sheet_name,
+                    "total_rows": len(df),
+                    "columns": df.columns.tolist(),
+                    "filtered_rows": 0,
+                    "applied_filters": applied_filters,
+                    "sample_urls": [],
+                    "missing_columns": [col],
+                }
         
+        # [PYTHON] Compute final counts
         results["filtered_rows"] = len(filtered_df)
+        results["applied_filters"] = applied_filters
         
-        # Dynamic grouping
+        # [PYTHON] Handle grouping if requested
         group_by = analysis_plan.get("group_by")
         if group_by:
-            actual_group_col = self._find_column_match(df.columns.tolist(), group_by)
+            actual_group_col = self._resolve_exact_column(df.columns.tolist(), group_by)
             if actual_group_col:
                 counts = filtered_df[actual_group_col].value_counts().to_dict()
                 results["grouped"] = {
@@ -177,15 +360,21 @@ class SEOAgent:
                     "percentages": {k: round(v/len(filtered_df)*100, 1) for k, v in counts.items()} if len(filtered_df) > 0 else {}
                 }
         
-        # Get URLs dynamically - use filtered_df instead of df
-        # Get URLs dynamically
+        # [PYTHON] Extract sample URLs from filtered results
         url_col = self._find_column_match(df.columns.tolist(), "address") or \
                    self._find_column_match(df.columns.tolist(), "url")
         
         if url_col:
             results["sample_urls"] = filtered_df[url_col].head(20).tolist()
+            if include_url_values:
+                url_series = filtered_df[url_col].dropna().astype(str)
+                limit = 20000
+                results["filtered_url_values"] = url_series.head(limit).tolist()
+                results["filtered_url_values_truncated"] = len(url_series) > limit
+        else:
+            results["sample_urls"] = []
 
-        # Statistics for ALL numeric columns dynamically
+        # [PYTHON] Compute statistics for numeric columns
         for c in filtered_df.columns:
             if filtered_df[c].dtype in ['int64', 'float64']:
                 if not filtered_df[c].isna().all():
@@ -195,7 +384,22 @@ class SEOAgent:
                         "max": float(filtered_df[c].max())
                     }
         
+        print(f"[Python] Query complete: {results['filtered_rows']}/{results['total_rows']} rows match")
         return results
+
+    def _resolve_exact_column(self, columns: List[str], target: Optional[str]) -> Optional[str]:
+        """Resolve a column name using case-insensitive exact match only.
+
+        This avoids fuzzy guessing when executing LLM-generated plans.
+        """
+        if not target:
+            return None
+
+        target_norm = target.strip().lower()
+        matches = [c for c in columns if c.strip().lower() == target_norm]
+        if len(matches) == 1:
+            return matches[0]
+        return None
     
     def _find_column_match(self, columns: List[str], target: str) -> Optional[str]:
         """Smart column matching - handles variations and typos."""
@@ -221,185 +425,133 @@ class SEOAgent:
         
         return None
     
-    def _parse_non_https_long_title_query(self, query: str) -> Optional[int]:
-        """Detect queries asking for non-HTTPS URLs with long title tags.
-
-        Returns the title length threshold (e.g. 60) if the pattern matches,
-        otherwise returns None so that generic LLM analysis can be used.
-        """
-        q = query.lower()
-        if "https" not in q or "title" not in q:
-            return None
-        
-        # Try to extract an explicit number (e.g. 60)
-        import re
-        match = re.search(r"(\d+)\s*character", q)
-        if match:
-            return int(match.group(1))
-        
-        match = re.search(r"(\d+)", q)
-        if match:
-            return int(match.group(1))
-        
-        # Default threshold
-        return 60
-    
-    def _analyze_non_https_long_titles(self, threshold: int) -> AgentResponse:
-        """Deterministic analysis: non-HTTPS URLs with long title tags.
-
-        This does NOT use the LLM for filtering; it scans all sheets,
-        finds one that has both URL and title-length columns, and returns
-        the exact matching rows as JSON.
-        """
-        best_sheet = None
-        best_address_col = None
-        best_title_len_col = None
-        
-        # Search all sheets for suitable columns
-        for sheet_name in self.available_sheets:
-            try:
-                df = self._load_sheet(sheet_name)
-            except Exception:
-                continue
-            
-            address_col = self._find_column_match(df.columns.tolist(), "address") or \
-                          self._find_column_match(df.columns.tolist(), "url")
-            
-            # Title length column: look for both "title" and "length" in name
-            title_len_col = None
-            for c in df.columns:
-                name = c.lower()
-                if "title" in name and "length" in name:
-                    title_len_col = c
-                    break
-            
-            if address_col and title_len_col:
-                best_sheet = sheet_name
-                best_address_col = address_col
-                best_title_len_col = title_len_col
-                # Prefer first match; typically page_titles_all
-                break
-        
-        if not best_sheet:
-            return AgentResponse(
-                status="error",
-                error="No sheet found with both URL and title length columns",
-                answer="Could not find any sheet containing both URL and title length information."
-            )
-        
-        # Load chosen sheet and apply deterministic filters
-        df = self._load_sheet(best_sheet)
-        addr_col = best_address_col  # type: ignore[assignment]
-        title_col = best_title_len_col  # type: ignore[assignment]
-        
-        addr_series = df[addr_col].astype(str)
-        title_len_series = pd.to_numeric(df[title_col], errors="coerce")
-        
-        mask_non_https = ~addr_series.str.startswith("https://", na=False)
-        mask_long_title = title_len_series > float(threshold)
-        mask = mask_non_https & mask_long_title
-        
-        matching_df = df[mask].copy()
-        rows = matching_df.to_dict(orient="records")
-        
-        answer_lines = [
-            f"Found {len(matching_df)} URLs that do not use HTTPS and have title tags longer than {threshold} characters.",
-        ]
-        
-        sample_urls = matching_df[addr_col].dropna().head(10).tolist()
-        if sample_urls:
-            answer_lines.append("Sample URLs:")
-            answer_lines.extend(f"- {u}" for u in sample_urls)
-        
-        answer = "\n".join(answer_lines)
-        
-        data = {
-            "sheet_used": best_sheet,
-            "address_column": addr_col,
-            "title_length_column": title_col,
-            "threshold": threshold,
-            "total_rows": len(df),
-            "matching_count": len(matching_df),
-            "rows": rows,
-        }
-        
-        return AgentResponse(status="success", answer=answer, data=data)
-    
     def analyze(self, query: str) -> AgentResponse:
-        """Main entry point - LLM-powered analysis."""
+        """
+        Main entry point for SEO analysis.
+        
+        Flow:
+        1. [PYTHON] Load schema from live spreadsheet
+        2. [LLM] Create analysis plan (NO calculations, just planning)
+        3. [PYTHON] Execute plan and compute results (SINGLE SOURCE OF TRUTH)
+        4. [LLM] Format Python's results into factual answer (NO inventing data)
+        """
         try:
-            # Special deterministic handler for common HTTPS + title length query
-            threshold = self._parse_non_https_long_title_query(query)
-            if threshold is not None:
-                return self._analyze_non_https_long_titles(threshold)
             
-            # Step 1: Get data context
+            # =====================================================================
+            # STEP 1: [PYTHON] Load schema from live spreadsheet
+            # =====================================================================
+            print(f"\n{'='*60}")
+            print(f"[SEO Agent] Processing query: {query[:80]}...")
+            print(f"{'='*60}")
+            
             data_context = self._get_data_context()
-            
-                        # Step 2: Ask LLM to create analysis plan (must consider ALL sheets)
-            plan_prompt = f"""You are designing a data filtering plan for this query.
 
-USER QUERY:
+            # =====================================================================
+            # STEP 1.5: [PYTHON] Rank sheets and pass only top candidates to LLM
+            # =====================================================================
+            candidates = self._rank_sheets_for_query(query, data_context, top_k=6)
+            candidate_names = [c["sheet"] for c in candidates]
+            candidate_summaries = {}
+            for name in candidate_names:
+                s = (data_context.get("sheet_summaries", {}) or {}).get(name) or {}
+                # Keep prompt compact and avoid truncating important column lists
+                candidate_summaries[name] = {
+                    "first_column": s.get("first_column"),
+                    "columns": s.get("columns") or [],
+                    "row_count": s.get("row_count"),
+                }
+            
+            # =====================================================================
+            # STEP 2: [LLM] Create analysis plan - NO calculations, just planning
+            # =====================================================================
+            print(f"\n[LLM] Creating analysis plan...")
+            
+            plan_prompt = f"""You are an SEO Analysis AI Agent. Your role is STRICTLY LIMITED to creating an analysis plan.
+
+IMPORTANT: You do NOT perform calculations. You do NOT access data directly.
+Python is the SINGLE SOURCE OF TRUTH for all data operations.
+
+YOUR TASK:
+Understand this SEO question and create a structured analysis plan that Python will execute.
+
+USER'S SEO QUESTION:
 "{query}"
 
-DATA CONTEXT (ALL SHEETS):
-{json.dumps(data_context, indent=2, default=str)[:5000]}
+AVAILABLE DATA (from Python):
+Python ranked sheets using the FIRST COLUMN (highest weight) + other columns.
+You MUST select sheet(s) ONLY from this candidate list.
 
-DATA STRUCTURE EXPLAINED:
-- data_context.available_sheets → list of ALL sheet names in the spreadsheet
-- data_context.sheet_summaries[sheet_name].columns → columns available in that sheet
-- data_context.sheet_summaries[sheet_name].row_count → how many rows that sheet has
+CANDIDATE SHEETS (ranked):
+{json.dumps(candidates, default=str)}
 
-YOUR JOB:
-1. Carefully read the USER QUERY and decide what columns are needed (e.g. URL/Address, title length, status code, indexability, etc.).
-2. Look through sheet_summaries for EVERY sheet and find which sheet has ALL required columns in one place.
-3. From all possible sheets, choose the SINGLE MOST RELEVANT sheet:
-     - It must contain all required columns.
-     - Prefer more specific sheets (e.g. page_titles_all, response_codes_all) over generic sheets (e.g. internal_all) when both contain the needed data.
-     - Do NOT always default to internal_all or url_all unless they are truly the best match.
-4. For that chosen sheet, create filters for EACH condition mentioned in the query. All filters must be applied together (logical AND).
+SCHEMA FOR CANDIDATES:
+{json.dumps(candidate_summaries, default=str)}
 
-CRITICAL RULES:
-- You MUST base your decision on ALL sheets in data_context; always check all sheet_summaries before choosing.
-- Use column names EXACTLY as they appear in the columns list for the chosen sheet.
-- Each distinct condition in the query becomes one filter entry.
-- Use these patterns for common SEO questions:
-    - "URLs without HTTPS" → Address or URL column with operator "not_starts_with" and value "https://".
-    - "title longer than X" → title length column with operator "greater_than" and numeric value X.
-    - "title shorter than X" → title length column with operator "less_than" and numeric value X.
-    - "status code X" → status code column with operator "equals" and numeric value X.
-    - "contains text" → appropriate text column with operator "contains" and value being that text.
+ANALYSIS PLAN RULES:
 
-OPERATOR GUIDE (use only these):
-- equals: exact match (e.g. Status Code equals 404)
-- not_equals: not equal to a value
-- contains: substring / text search (case-insensitive)
-- not_contains: NOT containing a substring
-- starts_with: starts with prefix
-- not_starts_with: does NOT start with prefix
-- greater_than: numeric strictly greater than value
-- less_than: numeric strictly less than value
+1. Identify ALL SEO conditions in the query (e.g., non-HTTPS, 404 errors, long titles, missing meta)
+2. Choose the best sheet(s) ONLY from the candidate list above
+3. Your choice MUST be justified referencing the first column + required columns
+4. Each condition = exactly one filter
+5. Use EXACT column names from the schema above
+6. Use ONLY these operators:
+   - equals, not_equals
+   - contains, not_contains  
+   - starts_with, not_starts_with
+   - greater_than, less_than
 
-OUTPUT FORMAT (STRICT):
-Return ONLY valid JSON (no markdown, no backticks, no comments):
+COMMON SEO PATTERNS:
+- "non-HTTPS URLs" → column containing Address/URL, operator: not_starts_with, value: "https://"
+- "404 errors" → Status Code column, operator: equals, value: 404
+- "title longer than 60" → Title Length column, operator: greater_than, value: 60
+- "missing meta description" → Meta Description column, operator: equals, value: ""
+- "indexable pages" → Indexability column, operator: equals, value: "Indexable"
+
+OUTPUT FORMAT (STRICT JSON ONLY - no markdown, no explanation):
+Option A (single sheet):
 {{
-    "sheet": "exact_sheet_name_from_available_sheets",
-    "filters": [
-        {{"column": "exact_column_name_from_that_sheet", "operator": "operator_type", "value": value}}
-    ]
+  "sheet": "exact_sheet_name_from_available_sheets",
+  "filters": [
+    {{"column": "exact_column_name", "operator": "operator_name", "value": "value"}}
+    ],
+    "justification": "Why this sheet is best (reference first column + needed columns)"
 }}
 
-EXAMPLE for query "Which URLs do not use HTTPS and have title tags longer than 60 characters?":
+Option B (multiple sheets needed):
 {{
-    "sheet": "page_titles_all",
-    "filters": [
-        {{"column": "Address", "operator": "not_starts_with", "value": "https://"}},
-        {{"column": "Title 1 Length", "operator": "greater_than", "value": 60}}
-    ]
-}}"""
+    "queries": [
+        {{
+            "sheet": "sheet_name_1",
+            "filters": [{{"column": "...", "operator": "...", "value": "..."}}],
+            "group_by": null,
+            "justification": "Why sheet 1 is needed"
+        }},
+        {{
+            "sheet": "sheet_name_2",
+            "filters": [{{"column": "...", "operator": "...", "value": "..."}}],
+            "group_by": null,
+            "justification": "Why sheet 2 is needed"
+        }}
+    ],
+    "combine": {{"method": "separate"}}
+}}
+
+COMBINE METHODS:
+- "separate": report per sheet (default)
+- "intersection": use when ALL conditions must be true but require different sheets; Python will intersect URLs
+- "union": use when you want URLs matching ANY of the sheet-level conditions; Python will union URLs
+
+IF REQUIRED COLUMN MISSING:
+{{
+  "error": "Cannot find column for [X] in any sheet",
+  "sheet": null,
+  "filters": []
+}}
+
+Return ONLY the JSON object."""
 
             plan_response = self.llm.call([
-                {"role": "system", "content": "You are a data filtering expert. Analyze the query carefully and create filters for EVERY condition mentioned. Use exact column names. Return only JSON."},
+                {"role": "system", "content": "You are an SEO query planner. Output ONLY valid JSON analysis plans. Never perform calculations. Never invent data. Never add markdown or explanations."},
                 {"role": "user", "content": plan_prompt}
             ], temperature=0.0)
             
@@ -408,7 +560,6 @@ EXAMPLE for query "Which URLs do not use HTTPS and have title tags longer than 6
             if plan_response:
                 try:
                     cleaned = plan_response.strip()
-                    # Remove markdown code blocks if present
                     if cleaned.startswith("```"):
                         lines = cleaned.split("\n")
                         cleaned = "\n".join([l for l in lines if not l.startswith("```")])
@@ -416,45 +567,215 @@ EXAMPLE for query "Which URLs do not use HTTPS and have title tags longer than 6
                         cleaned = cleaned[4:].strip()
                     
                     analysis_plan = json.loads(cleaned.strip())
-                    print(f"✓ Parsed analysis plan: {analysis_plan}")
+                    print(f"[LLM] Analysis plan created: {json.dumps(analysis_plan, indent=2)}")
+
+                    # Normalize and validate plan strictly
+                    plan_queries = self._normalize_plan_to_queries(analysis_plan)
+                    for pq in plan_queries:
+                        if pq.get("sheet") not in candidate_names:
+                            return AgentResponse(
+                                status="error",
+                                error="invalid_sheet_selection",
+                                answer=(
+                                    f"Cannot complete query: LLM selected sheet '{pq.get('sheet')}', "
+                                    f"which is not in Python's candidate list."
+                                ),
+                                data={"python_candidates": candidates, "llm_plan": analysis_plan},
+                            )
+                        
                 except Exception as e:
-                    print(f"✗ Failed to parse LLM response: {e}")
-                    print(f"Raw response: {plan_response}")
-                    analysis_plan = {"sheet": self.available_sheets[0] if self.available_sheets else "url_all", "filters": []}
+                    print(f"[LLM] Failed to parse response: {e}")
+                    return AgentResponse(
+                        status="error",
+                        error="invalid_plan_json",
+                        answer="LLM returned invalid JSON for the analysis plan. No analysis performed."
+                    )
             
-            print(f"Analysis plan: {analysis_plan}")
+            # =====================================================================
+            # STEP 3: [PYTHON] Execute plan - SINGLE SOURCE OF TRUTH
+            # =====================================================================
+            print(f"\n[Python] Executing analysis plan...")
+            plan_queries = self._normalize_plan_to_queries(analysis_plan)
+            per_sheet_results: List[Dict[str, Any]] = []
+            for pq in plan_queries:
+                res = self._execute_data_query(pq, include_url_values=True)
+                per_sheet_results.append({"plan": pq, "results": res})
+
+            # If any per-sheet execution errored, fail fast (Python is source of truth)
+            for item in per_sheet_results:
+                if item.get("results", {}).get("error"):
+                    return AgentResponse(
+                        status="error",
+                        error=item["results"]["error"],
+                        answer=f"Cannot complete query: {item['results']['error']}",
+                        data={"python_candidates": candidates, "queries": per_sheet_results},
+                    )
+
+            if len(per_sheet_results) == 1:
+                data_results = per_sheet_results[0]["results"]
+                data_results["sheet_justification"] = per_sheet_results[0]["plan"].get("justification")
+                data_results["python_candidates"] = candidates
+            else:
+                combine = analysis_plan.get("combine", {"method": "separate"})
+                combine_method = (combine or {}).get("method", "separate")
+
+                combined = None
+                if combine_method in {"intersection", "union"}:
+                    url_sets = []
+                    truncated = False
+                    for item in per_sheet_results:
+                        r = item.get("results", {})
+                        if r.get("filtered_url_values_truncated"):
+                            truncated = True
+                        values = r.get("filtered_url_values")
+                        if not isinstance(values, list):
+                            values = []
+                        url_sets.append(set(str(v) for v in values if v))
+
+                    if truncated:
+                        combined = {
+                            "method": combine_method,
+                            "error": "URL list too large to safely combine (truncated). Use separate or add narrower filters.",
+                        }
+                    else:
+                        if combine_method == "intersection":
+                            combined_set = set.intersection(*url_sets) if url_sets else set()
+                        else:
+                            combined_set = set.union(*url_sets) if url_sets else set()
+
+                        sample = list(sorted(combined_set))[:10]
+                        combined = {
+                            "method": combine_method,
+                            "combined_filtered_count": len(combined_set),
+                            "sample_urls": sample,
+                            "source_sheets": [i.get("plan", {}).get("sheet") for i in per_sheet_results],
+                        }
+
+                # Strip potentially large URL lists before sending to LLM
+                for item in per_sheet_results:
+                    r = item.get("results", {})
+                    if isinstance(r, dict):
+                        r.pop("filtered_url_values", None)
+                        r.pop("filtered_url_values_truncated", None)
+
+                data_results = {
+                    "python_candidates": candidates,
+                    "queries": per_sheet_results,
+                    "combine": combine,
+                    "combined": combined,
+                }
             
-            # Step 3: Execute the analysis
-            data_results = self._execute_data_query(analysis_plan)
+            # =====================================================================
+            # STEP 4: [LLM] Format results into factual answer - NO inventing data
+            # =====================================================================
+            print(f"\n[LLM] Formatting results...")
             
-            # Step 4: Generate natural language response using SEO Agent persona
-            response_prompt = f"""Answer this question using ONLY the data provided below. Do not make up information.
+            response_prompt = f"""You are an SEO Analysis AI Agent reporting results computed by Python.
 
-USER QUESTION: "{query}"
+CRITICAL: Python is the SINGLE SOURCE OF TRUTH for data. Use ONLY Python's computed results.
+You MAY perform reasoning and arithmetic (e.g., compute a percentage) ONLY from Python numbers.
+Do NOT invent data. Do NOT assume anything not present.
 
-ACTUAL DATA FROM ANALYSIS:
-{json.dumps(data_results, indent=2, default=str)[:4000]}
+USER'S QUESTION: "{query}"
 
-Instructions:
-1. Count: State the EXACT number from "filtered_rows"
-2. URLs: Show the ACTUAL URLs from "sample_urls" array (list first 10)
-3. Stats: If relevant, mention specific numbers from the stats
-4. Recommendation: ONE line if critical
+PYTHON'S COMPUTED RESULTS:
+{json.dumps(data_results, indent=2, default=str)[:4500]}
 
-Format:
-- Line 1: Direct answer with exact count
-- Lines 2-10: Actual URLs (if available)
-- Last line: Brief recommendation if needed
+REPORTING RULES:
 
-Use ONLY data from the JSON above. If sample_urls is empty or null, say "No URLs in filtered results" instead of listing URLs."""
+1. Use ONLY the numbers from Python's results above
+2. If results contain "combined" with combined_filtered_count: report that number and list combined.sample_urls (max 10)
+3. Otherwise if results contain "queries": report per sheet (each has results.filtered_rows and results.sample_urls)
+4. If results are single-sheet: use filtered_rows and sample_urls (and mention sheet_justification if present)
+5. If filtered_rows is 0: State "No URLs match the specified criteria."
+6. If sample_urls is empty: State "No sample URLs available."
+7. Mention the sheet selection justification (from sheet_justification or plan.justification) in 1 short clause
+8. Keep response under 10 lines
+
+DERIVED METRICS:
+- If the user asks for a percentage/percent, compute it from Python numbers.
+    - Single sheet: percentage = (filtered_rows / total_rows) * 100
+    - Multi-sheet per sheet: percentage_i = (results.filtered_rows / results.total_rows) * 100
+    - If required fields are missing, explicitly say you cannot compute the percentage.
+- If the user asks for an assessment (good/average/poor), you must:
+    - base it on the computed percentage you just calculated
+    - say it's a heuristic judgment
+    - avoid generic advice
+
+RESPONSE FORMAT:
+Line 1: Direct answer with exact count from filtered_rows
+Lines 2-8: List actual URLs from sample_urls (if available)
+Line 9-10: One brief factual observation if relevant
+
+FORBIDDEN:
+- Inventing URLs or counts not in Python's results
+- Performing your own calculations
+- Generic SEO advice not backed by the data above
+- Responses longer than 10 lines"""
 
             answer = self.llm.call([
-                {"role": "system", "content": "You are a data reporter. Report ONLY facts from the provided data. Never fabricate information. If data is missing, state that explicitly."},
+                {"role": "system", "content": "You are an SEO reporter. Use ONLY Python results for data. You MAY compute derived metrics from Python numbers. Never invent data. Be concise and factual."},
                 {"role": "user", "content": response_prompt}
             ], temperature=0.0)
+
+            # Generic completeness check: ask the LLM to verify it answered all parts,
+            # and to rewrite once if incomplete. (No per-query Python rules.)
+            completeness_prompt = f"""You are validating an SEO answer for completeness.
+
+USER QUESTION:
+"{query}"
+
+PYTHON RESULTS (source of truth):
+{json.dumps(data_results, indent=2, default=str)[:4500]}
+
+CURRENT ANSWER:
+{answer}
+
+TASK:
+1) List the explicit sub-questions the user asked.
+2) Mark whether CURRENT ANSWER addresses each.
+3) If anything is missing, produce a revised answer (<= 10 lines) that fully answers using ONLY Python results.
+
+OUTPUT FORMAT (STRICT JSON ONLY):
+{{
+  "subquestions": ["..."],
+  "coverage": [{{"subquestion": "...", "covered": true/false, "why": "brief"}}],
+  "missing": ["..."],
+  "complete": true/false,
+  "revised_answer": "string (<= 10 lines)"
+}}
+"""
+
+            checker = self.llm.call(
+                [
+                    {
+                        "role": "system",
+                        "content": "You are a strict completeness checker. Output ONLY valid JSON.",
+                    },
+                    {"role": "user", "content": completeness_prompt},
+                ],
+                temperature=0.0,
+            )
+
+            if checker:
+                try:
+                    cleaned = checker.strip()
+                    if cleaned.startswith("```"):
+                        lines = cleaned.split("\n")
+                        cleaned = "\n".join([l for l in lines if not l.startswith("```")])
+                    if cleaned.startswith("json"):
+                        cleaned = cleaned[4:].strip()
+                    obj = json.loads(cleaned)
+                    if isinstance(obj, dict) and obj.get("complete") is False and obj.get("revised_answer"):
+                        answer = str(obj["revised_answer"]).strip()
+                except Exception:
+                    pass
             
             if not answer:
                 answer = self._fallback_answer(query, data_results)
+            
+            print(f"\n[SEO Agent] Analysis complete")
+            print(f"{'='*60}\n")
             
             return AgentResponse(
                 status="success",
@@ -463,31 +784,29 @@ Use ONLY data from the JSON above. If sample_urls is empty or null, say "No URLs
             )
             
         except Exception as e:
-            print(f"SEO Agent error: {e}")
+            print(f"[SEO Agent] Error: {e}")
             import traceback
             traceback.print_exc()
             return AgentResponse(
                 status="error",
                 error=str(e),
-                answer=f"Error: {e}\n\nAvailable sheets: {', '.join(self.available_sheets)}"
+                answer=f"Error processing query: {e}"
             )
     
     def _fallback_answer(self, query: str, data: Dict) -> str:
-        """Generate fallback answer without LLM."""
-        answer = f"## Analysis Results\n\n"
-        answer += f"- Total rows: {data.get('total_rows', 'N/A')}\n"
-        answer += f"- Filtered rows: {data.get('filtered_rows', 'N/A')}\n"
+        """
+        [PYTHON] Generate fallback answer when LLM fails.
+        Uses only Python-computed data, no fabrication.
+        """
+        lines = []
+        lines.append(f"Found {data.get('filtered_rows', 0)} matching rows out of {data.get('total_rows', 0)} total.")
         
-        if "grouped" in data:
-            answer += f"\n### Grouped by {data['grouped']['column']}\n"
-            for k, v in data['grouped']['counts'].items():
-                pct = data['grouped']['percentages'].get(k, 0)
-                answer += f"- **{k}**: {v} ({pct}%)\n"
-        
-        if "sample_urls" in data:
-            answer += f"\n### Sample URLs\n"
+        if data.get("sample_urls"):
+            lines.append("\nSample URLs:")
             for url in data['sample_urls'][:10]:
-                answer += f"- `{url}`\n"
+                lines.append(f"- {url}")
+        else:
+            lines.append("\nNo sample URLs available in results.")
         
-        return answer
+        return "\n".join(lines)
 

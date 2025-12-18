@@ -58,7 +58,13 @@ async def startup():
     
     # Initialize SEO Agent
     try:
-        loader = GoogleSheetsLoader()
+        if not settings.google_sheets_api_key:
+            raise RuntimeError(
+                "GOOGLE_SHEETS_API_KEY is required for SEO agent sheet discovery. "
+                "Set it in your environment or .env file."
+            )
+
+        loader = GoogleSheetsLoader(api_key=settings.google_sheets_api_key)
         seo_agent = SEOAgent(loader, settings.google_sheets_url)
         print(f"✓ SEO Agent initialized with {len(seo_agent.available_sheets)} sheets")
     except Exception as e:
