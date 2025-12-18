@@ -1,15 +1,17 @@
 """
 Spike AI - Main Application
-Simplified FastAPI server for SEO analysis
+FastAPI server for SEO and Analytics analysis
 """
 
 import os
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from src.config import get_settings
 from src.loaders.sheets_loader import GoogleSheetsLoader
 from src.agents.seo_agent import SEOAgent
+from src.agents.analytics_agent import AnalyticsAgent
 from src.orchestrator.orchestrator import Orchestrator
 from src.api.routes import router, set_orchestrator
 
@@ -17,9 +19,18 @@ settings = get_settings()
 
 # Create FastAPI app
 app = FastAPI(
-    title="Spike AI SEO Agent",
-    description="AI backend for SEO analysis queries",
-    version="1.0.0"
+    title="Spike AI Agent",
+    description="""
+    AI backend for answering natural-language questions about:
+    - Web Analytics (GA4) - Tier 1
+    - SEO Audits (Screaming Frog exports) - Tier 2
+    
+    This system uses agent-based reasoning to process queries and return
+    structured data with natural language explanations.
+    """,
+    version="1.0.0",
+    docs_url="/docs",
+    redoc_url="/redoc"
 )
 
 # CORS
@@ -36,31 +47,46 @@ app.include_router(router)
 
 @app.on_event("startup")
 async def startup():
-    """Initialize on startup."""
-    print("=" * 50)
-    print("Starting Spike AI SEO Agent")
-    print("=" * 50)
+    """Initialize agents on startup."""
+    print("=" * 60)
+    print("Starting Spike AI Agent")
+    print(f"Server: {settings.host}:{settings.port}")
+    print("=" * 60)
     
+    seo_agent = None
+    analytics_agent = None
+    
+    # Initialize SEO Agent
     try:
-        # Initialize loader (public mode)
         loader = GoogleSheetsLoader()
-        
-        # Initialize SEO Agent
         seo_agent = SEOAgent(loader, settings.google_sheets_url)
-        print(f"Available sheets: {seo_agent.available_sheets}")
-        
-        # Initialize Orchestrator
-        orchestrator = Orchestrator(seo_agent=seo_agent)
-        set_orchestrator(orchestrator)
-        
-        print("=" * 50)
-        print("Spike AI Ready!")
-        print("=" * 50)
-        
+        print(f"✓ SEO Agent initialized with {len(seo_agent.available_sheets)} sheets")
     except Exception as e:
-        print(f"Error during startup: {e}")
-        # Create minimal orchestrator
-        set_orchestrator(Orchestrator())
+        print(f"⚠ SEO Agent initialization failed: {e}")
+    
+    # Initialize Analytics Agent
+    try:
+        credentials_path = Path(settings.credentials_path)
+        if credentials_path.exists():
+            analytics_agent = AnalyticsAgent()
+            print(f"✓ Analytics Agent initialized (credentials found at {credentials_path})")
+        else:
+            print(f"⚠ credentials.json not found at {credentials_path}")
+            print("  GA4 queries will fail until credentials are provided.")
+            # Still create agent - it will return proper error messages
+            analytics_agent = AnalyticsAgent()
+    except Exception as e:
+        print(f"⚠ Analytics Agent initialization failed: {e}")
+    
+    # Initialize Orchestrator with both agents
+    orchestrator = Orchestrator(seo_agent=seo_agent, analytics_agent=analytics_agent)
+    set_orchestrator(orchestrator)
+    
+    print("=" * 60)
+    print("Spike AI Ready!")
+    print(f"  - SEO Agent: {'✓ Active' if seo_agent else '✗ Inactive'}")
+    print(f"  - Analytics Agent: {'✓ Active' if analytics_agent else '✗ Inactive'}")
+    print("=" * 60)
 
 
 if __name__ == "__main__":

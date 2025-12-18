@@ -8,6 +8,7 @@ pydantic-settings>=2.1.0
 gspread>=6.0.0
 google-auth>=2.25.0
 google-api-python-client>=2.111.0
+google-analytics-data>=0.18.0
 
 # Data processing
 pandas>=2.2.0

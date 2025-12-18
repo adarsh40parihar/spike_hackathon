@@ -19,3 +19,4 @@ class AgentResponse:
     answer: Optional[str] = None
     data: Optional[Any] = None
     error: Optional[str] = None
+    agent_type: Optional[str] = None
