@@ -1,8 +1,5 @@
-"""
-Analytics Agent for GA4.
-Handles natural language queries about web analytics using the GA4 Data API.
-"""
 import logging
+import re
 from typing import Dict, Any, List, Optional
 
 from google.analytics.data_v1beta import BetaAnalyticsDataClient
@@ -26,17 +23,8 @@ logger = logging.getLogger(__name__)
 
 
 class AnalyticsAgent:
-    """
-    GA4 Analytics Agent.
-    
-    Responsibilities:
-    - Parse natural language queries into GA4 reporting plans
-    - Execute queries against the GA4 Data API
-    - Format and explain results
-    """
     
     def __init__(self):
-        """Initialize the Analytics Agent."""
         self._client: Optional[BetaAnalyticsDataClient] = None
         self.llm = get_llm_client()
         print("Analytics Agent initialized (GA4-powered)")
@@ -56,10 +44,6 @@ class AnalyticsAgent:
         return self._client
     
     def can_handle(self, query: str, property_id: Optional[str] = None) -> bool:
-        """
-        Determine if this agent can handle the query.
-        For GA4, we need a propertyId in the context.
-        """
         if not property_id:
             return False
         
@@ -232,6 +216,40 @@ class AnalyticsAgent:
             rows.append(data_row)
         
         return rows
+
+    def _wants_json_output(self, query: str) -> bool:
+        q = (query or "").lower()
+        return (
+            "json" in q
+            or "machine readable" in q
+            or "machine-readable" in q
+            or "as json" in q
+            or "in json" in q
+            or "return json" in q
+            or "output json" in q
+        )
+
+    def _clean_plain_text(self, text: str) -> str:
+        """Clean LLM output into a single-line, natural plain text answer."""
+        if not text:
+            return ""
+
+        s = str(text).strip()
+
+        # Remove escaped newline artifacts and any actual newlines
+        s = s.replace("\\r\\n", " ").replace("\\n", " ").replace("\\t", " ")
+        s = s.replace("\r", " ").replace("\n", " ")
+
+        # Remove common markdown tokens
+        s = s.replace("**", "").replace("__", "").replace("`", "")
+        s = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", s)
+
+        # Remove accidental '/n' artifacts if produced
+        s = s.replace("/n", " ")
+
+        # Collapse whitespace
+        s = re.sub(r"\s{2,}", " ", s).strip()
+        return s
     
     def _generate_explanation(
         self,
@@ -242,7 +260,9 @@ class AnalyticsAgent:
     ) -> str:
         """Generate a SHORT natural language explanation of the results."""
         if not data or row_count == 0:
-            return "No data available for this query. This may indicate no traffic during the specified period or that the page path does not match any recorded data."
+            return self._clean_plain_text(
+                "No data is available for the selected time period. This can happen if the property has low or zero traffic, or if the filters don’t match any recorded data."
+            )
         
         try:
             summary_data = data[:20] if len(data) > 20 else data
@@ -269,7 +289,9 @@ STRICT RULES:
             ]
             
             explanation = self.llm.call(messages, temperature=0.1)
-            return explanation.strip() if explanation else f"Retrieved {row_count} data points."
+            if explanation:
+                return self._clean_plain_text(explanation)
+            return self._clean_plain_text(f"Retrieved {row_count} data points.")
             
         except Exception as e:
             logger.error(f"Failed to generate explanation: {e}")
@@ -278,21 +300,23 @@ STRICT RULES:
                 metric_name = plan.metrics[0]
                 if metric_name in first_row:
                     value = first_row[metric_name]
-                    return f"Found {value} for the requested metric in the specified time period."
+                    return self._clean_plain_text(
+                        f"Found {value} for the requested metric in the specified time period."
+                    )
             
-            return f"Retrieved {row_count} data points from {plan.date_range.start_date} to {plan.date_range.end_date}."
+            return self._clean_plain_text(
+                f"Retrieved {row_count} data points from {plan.date_range.start_date} to {plan.date_range.end_date}."
+            )
     
-    def analyze(self, query: str, property_id: str) -> AgentResponse:
-        """
-        Execute a GA4 analytics query.
-        
-        Args:
-            query: Natural language query
-            property_id: GA4 property ID
-            
-        Returns:
-            AgentResponse with data and explanation
-        """
+    def analyze(
+        self,
+        query: str,
+        property_id: str,
+        *,
+        _force_data: bool = False,
+        _plan_override: Optional[GA4ReportingPlan] = None,
+    ) -> AgentResponse:
+
         if not property_id:
             return AgentResponse(
                 status="error",
@@ -301,9 +325,12 @@ STRICT RULES:
             )
         
         try:
+            wants_json = self._wants_json_output(query)
+            return_data = wants_json or _force_data
+
             # Step 1: Parse the query into a reporting plan
             logger.info(f"Parsing query: {query}")
-            plan = ga4_parser.parse(query)
+            plan = _plan_override or ga4_parser.parse(query)
             
             # Step 2: Execute the GA4 query
             logger.info(f"Executing GA4 query with plan: {plan.to_dict()}")
@@ -317,20 +344,26 @@ STRICT RULES:
             
             # Step 4: Generate explanation
             explanation = self._generate_explanation(query, plan, data, row_count)
+            if not wants_json:
+                explanation = self._clean_plain_text(explanation)
             
             return AgentResponse(
                 status="success",
                 answer=explanation,
-                data={
-                    "rows": data,
-                    "row_count": row_count,
-                    "metrics": plan.metrics,
-                    "dimensions": plan.dimensions,
-                    "date_range": {
-                        "start_date": plan.date_range.start_date,
-                        "end_date": plan.date_range.end_date
+                data=(
+                    {
+                        "rows": data,
+                        "row_count": row_count,
+                        "metrics": plan.metrics,
+                        "dimensions": plan.dimensions,
+                        "date_range": {
+                            "start_date": plan.date_range.start_date,
+                            "end_date": plan.date_range.end_date,
+                        },
                     }
-                }
+                    if return_data
+                    else None
+                ),
             )
             
         except FileNotFoundError as e:
@@ -345,5 +378,7 @@ STRICT RULES:
             return AgentResponse(
                 status="error",
                 error=f"Failed to execute GA4 query: {str(e)}",
-                answer=f"An error occurred while processing your analytics query: {str(e)}"
+                answer=self._clean_plain_text(
+                    f"An error occurred while processing your analytics query: {str(e)}"
+                ),
             )

@@ -1,7 +1,3 @@
-"""
-GA4 Credentials Handler.
-Manages loading and validation of Google Analytics credentials.
-"""
 import json
 from pathlib import Path
 from typing import Optional
@@ -13,10 +9,6 @@ from src.config import get_settings
 
 
 class GA4CredentialsHandler:
-    """
-    Handles GA4 service account credentials loading and client creation.
-    Designed to be evaluator-safe - credentials are loaded at runtime from credentials.json.
-    """
     
     _instance: Optional['GA4CredentialsHandler'] = None
     _client: Optional[BetaAnalyticsDataClient] = None
@@ -39,12 +31,6 @@ class GA4CredentialsHandler:
         return self._credentials_path
     
     def validate_credentials_file(self) -> bool:
-        """
-        Check if credentials.json exists and has valid structure.
-        
-        Returns:
-            bool: True if valid, False otherwise
-        """
         if not self._credentials_path.exists():
             return False
         
@@ -59,16 +45,6 @@ class GA4CredentialsHandler:
             return False
     
     def load_credentials(self) -> service_account.Credentials:
-        """
-        Load service account credentials from credentials.json.
-        
-        Returns:
-            service_account.Credentials: Google service account credentials
-            
-        Raises:
-            FileNotFoundError: If credentials.json doesn't exist
-            ValueError: If credentials file is invalid
-        """
         if self._credentials is not None:
             return self._credentials
         
@@ -92,12 +68,6 @@ class GA4CredentialsHandler:
         return self._credentials
     
     def get_client(self) -> BetaAnalyticsDataClient:
-        """
-        Get or create the GA4 Data API client.
-        
-        Returns:
-            BetaAnalyticsDataClient: GA4 Data API client
-        """
         if self._client is None:
             credentials = self.load_credentials()
             self._client = BetaAnalyticsDataClient(credentials=credentials)
@@ -105,10 +75,6 @@ class GA4CredentialsHandler:
         return self._client
     
     def reset(self):
-        """
-        Reset the cached credentials and client.
-        Useful for testing or when credentials are updated.
-        """
         self._credentials = None
         self._client = None
 

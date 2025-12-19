@@ -11,10 +11,6 @@ import os
 
 
 class Settings(BaseSettings):
-    """
-    Application settings loaded from environment variables.
-    Supports .env file for local development.
-    """
     
     # Application
     app_name: str = Field(default="Spike AI Agent", description="Application name")

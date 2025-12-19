@@ -169,6 +169,7 @@ VALID_DIMENSIONS = {
 # Metric aliases - map common terms to GA4 metric names
 METRIC_ALIASES = {
     "page views": "screenPageViews",
+    "page view": "screenPageViews",
     "pageviews": "screenPageViews",
     "views": "screenPageViews",
     "users": "activeUsers",
@@ -181,8 +182,10 @@ METRIC_ALIASES = {
     "avg session duration": "averageSessionDuration",
     "average session duration": "averageSessionDuration",
     "conversions": "conversions",
+    "conversion": "conversions",
     "revenue": "totalRevenue",
     "transactions": "transactions",
+    "transaction": "transactions",
     "events": "eventCount",
     "event count": "eventCount",
 }
@@ -192,6 +195,8 @@ DIMENSION_ALIASES = {
     "date": "date",
     "day": "date",
     "daily": "date",
+    "hour": "dateHour",
+    "hourly": "dateHour",
     "page": "pagePath",
     "page path": "pagePath",
     "url": "pagePath",

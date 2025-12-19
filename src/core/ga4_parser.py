@@ -4,6 +4,7 @@ Uses LLM to convert natural language queries into GA4 reporting plans.
 """
 import json
 import logging
+import re
 from typing import Dict, Any, List, Optional
 from dataclasses import dataclass, asdict
 
@@ -11,6 +12,8 @@ from src.utils.llm_client import get_llm_client
 from src.core.ga4_allowlist import (
     VALID_METRICS,
     VALID_DIMENSIONS,
+    METRIC_ALIASES,
+    DIMENSION_ALIASES,
     validate_metric,
     validate_dimension,
     resolve_metric_alias,
@@ -72,7 +75,7 @@ class GA4ReportingPlan:
 
 
 # System prompt for GA4 query parsing
-GA4_PARSER_SYSTEM_PROMPT = """You are a senior analytics engineer for Google Analytics 4 (GA4). Your job is to convert a natural-language analytics question into a safe, executable GA4 reporting plan.
+GA4_PARSER_SYSTEM_PROMPT_TEMPLATE = """You are a senior analytics engineer for Google Analytics 4 (GA4). Your job is to convert a natural-language analytics question into a safe, executable GA4 reporting plan.
 
 Important rules (follow exactly):
 1. OUTPUT JSON ONLY. No markdown, no explanations, no commentary, no extra text.
@@ -88,9 +91,9 @@ Important rules (follow exactly):
 11. Confidence & notes: raw_plan must include confidence (0.0-1.0) and short notes explaining ambiguous choices.
 12. Safety: Temperature low (deterministic). Do not perform calculations — only propose plan. Do not include any PII or security-sensitive data.
 
-ALLOWLIST METRICS: activeUsers, newUsers, totalUsers, sessions, sessionsPerUser, engagedSessions, engagementRate, bounceRate, averageSessionDuration, screenPageViews, screenPageViewsPerSession, eventCount, conversions, totalRevenue, transactions
+ALLOWLIST METRICS: {{ALLOWLIST_METRICS}}
 
-ALLOWLIST DIMENSIONS: date, dateHour, day, dayOfWeek, month, week, year, pagePath, pageTitle, landingPage, hostname, sessionSource, sessionMedium, sessionDefaultChannelGroup, sessionCampaignName, deviceCategory, browser, operatingSystem, country, city, region, eventName
+ALLOWLIST DIMENSIONS: {{ALLOWLIST_DIMENSIONS}}
 
 Output schema (exact keys and types). Return a single JSON object with these top-level keys:
 
@@ -127,10 +130,18 @@ Always prefer standard_plan values for execution. Keep raw_plan expressive but t
 """
 
 
+def _format_allowlist(values) -> str:
+    return ", ".join(sorted(values))
+
+
+GA4_PARSER_SYSTEM_PROMPT = (
+    GA4_PARSER_SYSTEM_PROMPT_TEMPLATE
+    .replace("{{ALLOWLIST_METRICS}}", _format_allowlist(VALID_METRICS))
+    .replace("{{ALLOWLIST_DIMENSIONS}}", _format_allowlist(VALID_DIMENSIONS))
+)
+
+
 class GA4QueryParser:
-    """
-    Parses natural language queries into GA4 reporting plans using LLM.
-    """
     
     def __init__(self):
         """Initialize the query parser."""
@@ -284,6 +295,148 @@ class GA4QueryParser:
         
         cleaned = cleaned.strip()
         return json.loads(cleaned)
+
+    def _looks_like_analytics_query(self, query: str) -> bool:
+        q = (query or "").lower()
+        # Broad signals; keeps this resilient across many queries.
+        analytics_signals = [
+            "ga4",
+            "google analytics",
+            "analytics",
+            "traffic",
+            "views",
+            "pageviews",
+            "page views",
+            "sessions",
+            "users",
+            "active users",
+            "new users",
+            "conversion",
+            "conversions",
+            "revenue",
+            "transactions",
+            "engagement",
+            "bounce",
+            "trend",
+            "top ",
+            "last ",
+            "previous ",
+            "yesterday",
+            "today",
+            "daily",
+            "weekly",
+            "monthly",
+        ]
+        return any(s in q for s in analytics_signals)
+
+    def _infer_date_range_from_query(self, query: str) -> DateRange:
+        q = (query or "").lower().strip()
+
+        if "yesterday" in q:
+            return DateRange(start_date="yesterday", end_date="yesterday")
+
+        # last N days / past N days
+        m = re.search(r"\b(last|past)\s+(\d{1,3})\s+days?\b", q)
+        if m:
+            n = int(m.group(2))
+            n = max(1, min(n, 365))
+            return DateRange(start_date=f"{n}daysAgo", end_date="today")
+
+        # previous month / last month
+        if "previous month" in q or "last month" in q:
+            # GA4 supports relative dates like "30daysAgo"; using 60 to cover full month-ish.
+            return DateRange(start_date="60daysAgo", end_date="today")
+
+        # previous week / last week
+        if "previous week" in q or "last week" in q:
+            return DateRange(start_date="14daysAgo", end_date="today")
+
+        # default
+        return DateRange(start_date="30daysAgo", end_date="today")
+
+    def _infer_metrics_from_query(self, query: str) -> List[str]:
+        q = (query or "").lower()
+        candidates: List[str] = []
+
+        # Single source of truth: ga4_allowlist alias maps.
+        for alias, metric in METRIC_ALIASES.items():
+            if alias in q:
+                candidates.append(metric)
+
+        # If no explicit metric term, prefer views for page-related tasks.
+        if not candidates and ("page" in q or "url" in q or "landing" in q):
+            candidates = ["screenPageViews"]
+
+        candidates = list(dict.fromkeys(candidates))
+        return self._validate_and_resolve_metrics(candidates)
+
+    def _infer_dimensions_from_query(self, query: str) -> List[str]:
+        q = (query or "").lower()
+        dims: List[str] = []
+
+        # Time granularity
+        if "hour" in q or "hourly" in q:
+            dims.append("dateHour")
+        elif "daily" in q or "day by day" in q or "trend" in q or "over time" in q:
+            dims.append("date")
+
+        # Page-related
+        if "landing page" in q:
+            dims.append("landingPage")
+        elif "page" in q or "pages" in q or "url" in q or "path" in q:
+            dims.append("pagePath")
+
+        # Single source of truth: ga4_allowlist alias maps (skip ones handled above).
+        excluded_aliases = {
+            "date",
+            "day",
+            "daily",
+            "hour",
+            "hourly",
+            "page",
+            "page path",
+            "url",
+            "path",
+            "landing page",
+        }
+        for alias, dim in DIMENSION_ALIASES.items():
+            if alias in excluded_aliases:
+                continue
+            if alias in q:
+                dims.append(dim)
+
+        dims = list(dict.fromkeys(dims))
+        return self._validate_and_resolve_dimensions(dims)
+
+    def _infer_limit_from_query(self, query: str) -> int:
+        q = (query or "").lower()
+        # top N
+        m = re.search(r"\btop\s+(\d{1,5})\b", q)
+        if m and "%" not in q[m.start() : m.end() + 3]:
+            n = int(m.group(1))
+            return max(1, min(n, 100000))
+        # default
+        return 1000
+
+    def _heuristic_plan(self, query: str) -> GA4ReportingPlan:
+        metrics = self._infer_metrics_from_query(query)
+        dimensions = self._infer_dimensions_from_query(query)
+        date_range = self._infer_date_range_from_query(query)
+
+        # Ensure we always return something executable.
+        if not metrics:
+            metrics = ["activeUsers", "sessions", "screenPageViews"]
+        if not dimensions:
+            dimensions = ["date"]
+
+        return GA4ReportingPlan(
+            metrics=metrics,
+            dimensions=dimensions,
+            date_range=date_range,
+            dimension_filters=None,
+            order_by=None,
+            limit=min(self._infer_limit_from_query(query), 100000),
+        )
     
     def parse(self, query: str) -> GA4ReportingPlan:
         """
@@ -312,6 +465,13 @@ class GA4QueryParser:
             )
         
         if parsed.get("intent") == "non_analytics":
+            # LLM can be overly strict for mixed SEO+GA4 queries.
+            # If the query has clear analytics signals, fall back to a safe heuristic plan.
+            if self._looks_like_analytics_query(query):
+                logger.warning("LLM returned non_analytics, falling back to heuristic GA4 plan")
+                plan = self._heuristic_plan(query)
+                logger.info(f"Generated heuristic reporting plan: {plan.to_dict()}")
+                return plan
             raise ValueError("Query is not related to analytics. Please rephrase your question to request analytics data.")
         
         standard_plan = parsed.get("standard_plan", {})

@@ -5,11 +5,7 @@ from typing import List, Dict, Optional
 import json
 
 class GoogleSheetsLoader:
-    """
-    Google Sheets loader using requests + Sheets API v4 (READ-ONLY).
-    Works for PUBLIC spreadsheets.
-    """
-
+   
     def __init__(self, api_key: str):
         if not api_key:
             raise ValueError("Google Sheets API key is required")
@@ -17,11 +13,6 @@ class GoogleSheetsLoader:
         self.api_key = api_key
         self.spreadsheet_id: Optional[str] = None
         self.sheet_map: Dict[str, int] = {}
-
-    # --------------------------------------------------
-    # Public API
-    # --------------------------------------------------
-
     def load_spreadsheet(self, url: str) -> None:
         self.spreadsheet_id = self._extract_sheet_id(url)
         self.sheet_map = self._discover_sheets()
@@ -40,17 +31,11 @@ class GoogleSheetsLoader:
 
         return self._parse_rows(rows)
 
-    # --------------------------------------------------
-    # Internal helpers
-    # --------------------------------------------------
-
     def _extract_sheet_id(self, url: str) -> str:
         match = re.search(r"/spreadsheets/d/([a-zA-Z0-9-_]+)", url)
         if not match:
             raise ValueError("Invalid Google Sheets URL")
         return match.group(1)
-
-    # ------------------ IMPORTANT FIX ------------------
 
     def _discover_sheets(self) -> Dict[str, int]:
         """
@@ -87,9 +72,6 @@ class GoogleSheetsLoader:
         return self._extract_rows(payload)
 
     def _clean_gviz_json(self, text: str) -> Dict:
-        """
-        Extract and parse JSON from Google Visualization response safely.
-        """
         match = re.search(r"setResponse\((.*)\);", text, re.S)
         if not match:
             raise ValueError("Invalid gviz response")
@@ -116,8 +98,6 @@ class GoogleSheetsLoader:
 
         return [headers] + data
 
-    # ------------------ PARSING ------------------
-
     def _parse_rows(self, rows: List[List[str]]) -> pd.DataFrame:
         max_cols = max(len(r) for r in rows)
         normalized = [r + [""] * (max_cols - len(r)) for r in rows]
@@ -129,7 +109,6 @@ class GoogleSheetsLoader:
 
         df = pd.DataFrame(normalized[1:], columns=headers)
 
-        # Drop empty rows
         df = df[(df != "").any(axis=1)]
 
         return df.reset_index(drop=True)

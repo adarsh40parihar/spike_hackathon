@@ -1,70 +1,28 @@
-"""SEO Agent - LLM reasoning on top of Python-fetched data.
-
-Architecture:
-- Python: Fetches live spreadsheet data + validates columns + executes filters (source of truth for raw data)
-- LLM (via LiteLLM): Planning + reasoning + reporting
-
-Important:
-- The LLM MAY do reasoning and arithmetic (e.g., percentages) but ONLY using numbers present in Python results.
-- The LLM must never invent counts/URLs/columns.
-"""
-
 import pandas as pd
 from typing import Dict, Any, List, Optional
 import json
 import re
+import threading
+import time
 
 from src.agents.base_agent import AgentResponse
 from src.loaders.sheets_loader import GoogleSheetsLoader
 from src.utils.llm_client import get_llm_client
 
 
-# =============================================================================
-# SEO AGENT ROLE DEFINITION
-# =============================================================================
-"""
-You are an SEO Analysis AI Agent whose role is:
-1. PLANNING: Create structured analysis plans for Python to execute
-2. REASONING + REPORTING: Compute derived metrics (percentages) and answer the user's question
-    using ONLY Python's computed results
-
-You must NEVER:
-- Invent or fabricate SEO data
-- Assume columns exist without verification
-- Provide generic SEO advice not backed by data
-
-Python is the SINGLE SOURCE OF TRUTH for:
-- Fetching data from spreadsheets
-- Validating column existence
-- Filtering rows based on conditions
-- Computing counts, statistics, aggregations
-- Returning structured JSON results
-"""
-
 
 class SEOAgent:
-    """
-    SEO Analysis Agent with strict separation of concerns.
     
-    Architecture:
-    - LLM Role: Query understanding + Response formatting (NO calculations)
-    - Python Role: Data fetching + Filtering + Computing (SINGLE SOURCE OF TRUTH)
-    
-    Flow:
-    1. User asks SEO question
-    2. LLM creates structured analysis plan (JSON)
-    3. Python executes plan on live spreadsheet data
-    4. Python returns computed results (counts, URLs, stats)
-    5. LLM formats results into factual SEO answer
-    """
-    
-    def __init__(self, loader: GoogleSheetsLoader, sheet_url: str):
+    def __init__(self, loader: GoogleSheetsLoader, sheet_url: str, refresh_interval_seconds: int = 300):
         self.loader = loader
+        self.sheet_url = sheet_url
+        self.refresh_interval_seconds = max(30, int(refresh_interval_seconds or 300))
+        self._stop_refresh = threading.Event()
+        self._last_refresh_ts = 0.0
+
         self.loader.load_spreadsheet(sheet_url)
         self.available_sheets = self.loader.get_worksheet_names()
         self.llm = get_llm_client()
-
-        # Operators allowed for LLM-generated plans (Python will enforce this)
         self.allowed_operators = {
             "equals",
             "not_equals",
@@ -79,18 +37,36 @@ class SEOAgent:
         print(f"SEO Agent ready with {len(self.available_sheets)} sheets")
         print(f"  → LLM: Query planning & response formatting")
         print(f"  → Python: Data operations (single source of truth)")
+
+        # Background refresh job: keep sheet metadata up to date
+        self._start_refresh_job()
+
+    def _refresh_spreadsheet_metadata(self) -> None:
+        """Refresh spreadsheet sheet list (safe, best-effort)."""
+        try:
+            self.loader.load_spreadsheet(self.sheet_url)
+            self.available_sheets = self.loader.get_worksheet_names()
+            self._last_refresh_ts = time.time()
+        except Exception as e:
+            # Best-effort refresh; don't break queries
+            print(f"[SEO Agent] Sheet refresh failed: {e}")
+
+    def _refresh_loop(self) -> None:
+        while not self._stop_refresh.is_set():
+            time.sleep(self.refresh_interval_seconds)
+            if self._stop_refresh.is_set():
+                break
+            self._refresh_spreadsheet_metadata()
+
+    def _start_refresh_job(self) -> None:
+        t = threading.Thread(target=self._refresh_loop, name="seo-sheets-refresh", daemon=True)
+        t.start()
     
     def _load_sheet(self, name: str) -> pd.DataFrame:
         """Load a sheet by name."""
         return self.loader.load_worksheet(name)
     
     def _get_data_context(self) -> Dict[str, Any]:
-        """
-        [PYTHON] Build data context from live spreadsheet.
-        
-        This is executed by Python to provide LLM with factual schema information.
-        LLM uses this to create valid analysis plans with correct column names.
-        """
         context = {
             "available_sheets": self.available_sheets,
             "sheet_summaries": {}
@@ -137,10 +113,6 @@ class SEOAgent:
         return score
 
     def _rank_sheets_for_query(self, query: str, data_context: Dict[str, Any], top_k: int = 6) -> List[Dict[str, Any]]:
-        """Rank sheets for a query using deterministic Python heuristics.
-
-        Primary signal: FIRST COLUMN relevance (highest weight), then other columns.
-        """
         query_tokens = self._tokenize(query)
         summaries: Dict[str, Any] = data_context.get("sheet_summaries", {}) or {}
 
@@ -170,7 +142,6 @@ class SEOAgent:
         return ranked[: max(1, top_k)]
 
     def _normalize_plan_to_queries(self, plan: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Normalize LLM output into a list of per-sheet query plans."""
         if not isinstance(plan, dict):
             raise ValueError("Plan must be a JSON object")
 
@@ -200,19 +171,13 @@ class SEOAgent:
 
         return normalized
     
-    def _execute_data_query(self, analysis_plan: Dict[str, Any], *, include_url_values: bool = False) -> Dict[str, Any]:
-        """
-        [PYTHON] Execute analysis plan on live spreadsheet data.
-        
-        This is the SINGLE SOURCE OF TRUTH for all SEO data operations:
-        - Fetches data from specified sheet
-        - Validates column existence
-        - Applies filters (equals, contains, greater_than, etc.)
-        - Computes counts and statistics
-        - Returns structured JSON results
-        
-        LLM NEVER performs these operations - only Python does.
-        """
+    def _execute_data_query(
+        self,
+        analysis_plan: Dict[str, Any],
+        *,
+        include_url_values: bool = False,
+        url_allowlist: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
         results = {}
         
         sheet_name = analysis_plan.get("sheet")
@@ -234,6 +199,45 @@ class SEOAgent:
         results["sheet_used"] = sheet_name
         results["total_rows"] = len(df)
         results["columns"] = df.columns.tolist()
+
+        # Optional: restrict analysis to a GA4-selected set of pages (mixed intent only).
+        if url_allowlist is not None:
+            allowlist = [str(x).strip() for x in (url_allowlist or []) if str(x).strip()]
+            if not allowlist:
+                return {
+                    "error": "No GA4 pages provided for SEO filtering",
+                    "sheet_used": sheet_name,
+                    "total_rows": len(df),
+                    "columns": df.columns.tolist(),
+                    "filtered_rows": 0,
+                    "applied_filters": [],
+                    "sample_urls": [],
+                }
+
+            url_col = (
+                self._find_column_match(df.columns.tolist(), "address")
+                or self._find_column_match(df.columns.tolist(), "url")
+                or self._find_column_match(df.columns.tolist(), "page")
+            )
+            if not url_col:
+                return {
+                    "error": "Could not find a URL/address column to restrict SEO analysis to GA4-selected pages",
+                    "sheet_used": sheet_name,
+                    "total_rows": len(df),
+                    "columns": df.columns.tolist(),
+                    "filtered_rows": 0,
+                    "applied_filters": [],
+                    "sample_urls": [],
+                }
+
+            pattern = "|".join(re.escape(p) for p in allowlist)
+            df = df[df[url_col].astype(str).str.contains(pattern, case=False, na=False)].copy()
+            results["ga4_page_filter"] = {
+                "url_column": url_col,
+                "pages_count": len(allowlist),
+                "rows_after_page_filter": len(df),
+            }
+            results["total_rows"] = len(df)
         
         # [PYTHON] Apply filters - all filtering logic executed by Python
         filters = analysis_plan.get("filters", [])
@@ -373,25 +377,11 @@ class SEOAgent:
                 results["filtered_url_values_truncated"] = len(url_series) > limit
         else:
             results["sample_urls"] = []
-
-        # [PYTHON] Compute statistics for numeric columns
-        for c in filtered_df.columns:
-            if filtered_df[c].dtype in ['int64', 'float64']:
-                if not filtered_df[c].isna().all():
-                    results[f"{c}_stats"] = {
-                        "mean": round(filtered_df[c].mean(), 2),
-                        "min": float(filtered_df[c].min()),
-                        "max": float(filtered_df[c].max())
-                    }
         
         print(f"[Python] Query complete: {results['filtered_rows']}/{results['total_rows']} rows match")
         return results
 
     def _resolve_exact_column(self, columns: List[str], target: Optional[str]) -> Optional[str]:
-        """Resolve a column name using case-insensitive exact match only.
-
-        This avoids fuzzy guessing when executing LLM-generated plans.
-        """
         if not target:
             return None
 
@@ -424,31 +414,72 @@ class SEOAgent:
                 return col
         
         return None
-    
-    def analyze(self, query: str) -> AgentResponse:
+
+    def _wants_json_output(self, query: str) -> bool:
+        """Decide output format based on explicit user request.
+
+        Rule: return JSON only if user explicitly asks for JSON/machine-readable output.
         """
-        Main entry point for SEO analysis.
-        
-        Flow:
-        1. [PYTHON] Load schema from live spreadsheet
-        2. [LLM] Create analysis plan (NO calculations, just planning)
-        3. [PYTHON] Execute plan and compute results (SINGLE SOURCE OF TRUTH)
-        4. [LLM] Format Python's results into factual answer (NO inventing data)
-        """
+        q = (query or "").lower()
+        return (
+            "json" in q
+            or "machine readable" in q
+            or "machine-readable" in q
+            or "as json" in q
+            or "in json" in q
+            or "return json" in q
+            or "output json" in q
+        )
+
+    def _clean_plain_text(self, text: str) -> str:
+        """Clean LLM output into natural plain text (no markdown artifacts)."""
+        if not text:
+            return ""
+
+        s = str(text).strip()
+
+        # Convert escaped sequences to real whitespace/newlines
+        s = s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", " ")
+
+        # Remove common markdown tokens
+        s = s.replace("**", "").replace("__", "").replace("`", "")
+        s = re.sub(r"(?m)^\s{0,3}#{1,6}\s+", "", s)
+
+        # Remove accidental '/n' artifacts if produced
+        s = s.replace("/n", " ")
+
+        # Collapse excessive blank lines
+        s = re.sub(r"\n{3,}", "\n\n", s).strip()
+        return s
+
+    def _safe_json_from_llm(self, text: str) -> Optional[Dict[str, Any]]:
+        """Parse JSON returned by the LLM (handles fenced outputs)."""
+        if not text:
+            return None
+        cleaned = str(text).strip()
+        if cleaned.startswith("```"):
+            lines = cleaned.split("\n")
+            cleaned = "\n".join([l for l in lines if not l.startswith("```")]).strip()
+        if cleaned.startswith("json"):
+            cleaned = cleaned[4:].strip()
         try:
-            
-            # =====================================================================
-            # STEP 1: [PYTHON] Load schema from live spreadsheet
-            # =====================================================================
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict):
+                return obj
+            return {"value": obj}
+        except Exception:
+            return None
+    
+    def analyze(self, query: str, url_allowlist: Optional[List[str]] = None) -> AgentResponse:
+        try:
+            # Best-effort: if refresh loop hasn't run yet, refresh once per interval.
+            if (time.time() - self._last_refresh_ts) > self.refresh_interval_seconds:
+                self._refresh_spreadsheet_metadata()
             print(f"\n{'='*60}")
             print(f"[SEO Agent] Processing query: {query[:80]}...")
             print(f"{'='*60}")
             
             data_context = self._get_data_context()
-
-            # =====================================================================
-            # STEP 1.5: [PYTHON] Rank sheets and pass only top candidates to LLM
-            # =====================================================================
             candidates = self._rank_sheets_for_query(query, data_context, top_k=6)
             candidate_names = [c["sheet"] for c in candidates]
             candidate_summaries = {}
@@ -461,9 +492,6 @@ class SEOAgent:
                     "row_count": s.get("row_count"),
                 }
             
-            # =====================================================================
-            # STEP 2: [LLM] Create analysis plan - NO calculations, just planning
-            # =====================================================================
             print(f"\n[LLM] Creating analysis plan...")
             
             plan_prompt = f"""You are an SEO Analysis AI Agent. Your role is STRICTLY LIMITED to creating an analysis plan.
@@ -591,14 +619,11 @@ Return ONLY the JSON object."""
                         answer="LLM returned invalid JSON for the analysis plan. No analysis performed."
                     )
             
-            # =====================================================================
-            # STEP 3: [PYTHON] Execute plan - SINGLE SOURCE OF TRUTH
-            # =====================================================================
             print(f"\n[Python] Executing analysis plan...")
             plan_queries = self._normalize_plan_to_queries(analysis_plan)
             per_sheet_results: List[Dict[str, Any]] = []
             for pq in plan_queries:
-                res = self._execute_data_query(pq, include_url_values=True)
+                res = self._execute_data_query(pq, include_url_values=True, url_allowlist=url_allowlist)
                 per_sheet_results.append({"plan": pq, "results": res})
 
             # If any per-sheet execution errored, fail fast (Python is source of truth)
@@ -665,11 +690,8 @@ Return ONLY the JSON object."""
                     "combined": combined,
                 }
             
-            # =====================================================================
-            # STEP 4: [LLM] Format results into factual answer - NO inventing data
-            # =====================================================================
-            print(f"\n[LLM] Formatting results...")
-            
+            wants_json = self._wants_json_output(query)
+
             response_prompt = f"""You are an SEO Analysis AI Agent reporting results computed by Python.
 
 CRITICAL: Python is the SINGLE SOURCE OF TRUTH for data. Use ONLY Python's computed results.
@@ -713,13 +735,47 @@ FORBIDDEN:
 - Generic SEO advice not backed by the data above
 - Responses longer than 10 lines"""
 
-            answer = self.llm.call([
-                {"role": "system", "content": "You are an SEO reporter. Use ONLY Python results for data. You MAY compute derived metrics from Python numbers. Never invent data. Be concise and factual."},
-                {"role": "user", "content": response_prompt}
-            ], temperature=0.0)
+            if wants_json:
+                json_prompt = (
+                    response_prompt
+                    + "\n\nOUTPUT RULE: Return ONLY valid JSON (no markdown, no extra text)."
+                    + "\nIf you cannot answer, still return JSON with an 'error' field."
+                )
+                answer = self.llm.call(
+                    [
+                        {
+                            "role": "system",
+                            "content": "Return ONLY valid JSON. No markdown. No extra text.",
+                        },
+                        {"role": "user", "content": json_prompt},
+                    ],
+                    temperature=0.0,
+                )
 
-            # Generic completeness check: ask the LLM to verify it answered all parts,
-            # and to rewrite once if incomplete. (No per-query Python rules.)
+                parsed = self._safe_json_from_llm(answer)
+                if parsed is None:
+                    # Fallback: wrap Python results as JSON if LLM didn't comply
+                    answer = json.dumps({"result": data_results}, ensure_ascii=False)
+            else:
+                text_prompt = (
+                    response_prompt
+                    + "\n\nOUTPUT RULE: Return plain text only (no JSON, no markdown, no asterisks, no backticks)."
+                    + "\nDo not repeat the user's question. Keep it concise."
+                )
+                answer = self.llm.call(
+                    [
+                        {
+                            "role": "system",
+                            "content": (
+                                "Write a clean, concise plain-text SEO answer. "
+                                "No markdown (no **, no #, no backticks). No JSON unless explicitly asked."
+                            ),
+                        },
+                        {"role": "user", "content": text_prompt},
+                    ],
+                    temperature=0.0,
+                )
+                answer = self._clean_plain_text(answer)
             completeness_prompt = f"""You are validating an SEO answer for completeness.
 
 USER QUESTION:
@@ -770,6 +826,9 @@ OUTPUT FORMAT (STRICT JSON ONLY):
                         answer = str(obj["revised_answer"]).strip()
                 except Exception:
                     pass
+
+            if not wants_json:
+                answer = self._clean_plain_text(answer)
             
             if not answer:
                 answer = self._fallback_answer(query, data_results)
@@ -780,7 +839,7 @@ OUTPUT FORMAT (STRICT JSON ONLY):
             return AgentResponse(
                 status="success",
                 answer=answer,
-                data=data_results
+                data=data_results if wants_json else None,
             )
             
         except Exception as e:
@@ -804,7 +863,7 @@ OUTPUT FORMAT (STRICT JSON ONLY):
         if data.get("sample_urls"):
             lines.append("\nSample URLs:")
             for url in data['sample_urls'][:10]:
-                lines.append(f"- {url}")
+                lines.append(f"{url}")
         else:
             lines.append("\nNo sample URLs available in results.")
         
