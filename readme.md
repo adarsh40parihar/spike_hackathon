@@ -1,68 +1,111 @@
 # Spike AI Agent
 
-Production-ready AI backend for answering natural-language questions about:
-- **Web Analytics (GA4)** - Tier 1 Agent
-- **SEO Audits (Screaming Frog exports)** - Tier 2 Agent
+FastAPI backend that answers natural-language questions using two agents:
 
-## Features
+- Analytics Agent (GA4): queries Google Analytics 4 via the GA4 Data API.
+- SEO Agent (Sheets): analyzes Screaming Frog crawl exports stored in Google Sheets.
 
-### Analytics Agent (GA4)
-- Natural language queries for Google Analytics 4 data
-- Supports metrics: users, sessions, pageviews, bounce rate, etc.
-- Supports dimensions: date, page path, source, device, country, etc.
-- Date range filtering and comparisons
-- LLM-powered query parsing and result explanation
+It also supports mixed queries: GA4 first (to pick the most important pages), then SEO only on those selected pages.
 
-### SEO Agent
-- Analyzes Screaming Frog SEO crawl data from Google Sheets
-- Supports filtering by URL, status codes, title tags, meta descriptions
-- Dynamic sheet discovery and column matching
-- LLM-powered analysis and recommendations
+## High-Level Design (HLD)
+
+
+![High-Level Design](docs/assets/hld.png)
+
+### End-to-end flow
+
+1. Client (Postman/user) sends `POST /query` to the FastAPI backend.
+2. Orchestrator classifies the intent using the LLM:
+   - analytics → GA4 only
+   - seo → SEO only
+   - mixed → GA4 → select pages → SEO on those pages
+3. Analytics Agent:
+   - LLM turns the question into a GA4 reporting plan.
+   - Plan is validated against the allowlist (`src/core/ga4_allowlist.py`).
+   - GA4 Data API is called, then results are summarized into a short answer.
+4. SEO Agent:
+   - Loads Screaming Frog data from Google Sheets.
+   - Applies filters/logic described by the question.
+   - Returns findings and recommended actions.
+5. Mixed flow:
+   - GA4 results are used to pick a URL allowlist (e.g., top N pages).
+   - SEO Agent runs only for those URLs.
+   - Orchestrator returns a single unified answer.
 
 ## Quick Start
 
-### 1. Install Dependencies
+### 1) Install dependencies
+
 ```bash
 pip install -r requirements.txt
 ```
 
-### 2. Configure Environment
-Copy `.env.example` to `.env` and update:
+### 2) Configure environment
+
+Copy `.env.example` to `.env` and set values:
+
 ```bash
 cp .env.example .env
 ```
 
-Required settings:
-- `LITELLM_API_KEY` - Your LiteLLM API key
-- `LITELLM_BASE_URL` - LiteLLM proxy URL
-- `GOOGLE_SHEETS_URL` - Google Sheets URL for SEO data
+Required (for LLM features):
 
-### 3. Add GA4 Credentials (for Analytics Agent)
-Place your Google service account `credentials.json` in the project root.
+- `LITELLM_BASE_URL`
+- `LITELLM_API_KEY` (if your proxy requires it)
+- `LLM_MODEL`
 
-### 4. Run the Server
+Required (for SEO sheet discovery):
+
+- `GOOGLE_SHEETS_API_KEY`
+- `GOOGLE_SHEETS_URL`
+
+Required (for GA4 queries):
+
+- `CREDENTIALS_PATH` (defaults to `credentials.json` in project root)
+- You must provide a GA4 `propertyId` in the `/query` request body.
+
+### 3) Run the server
+
 ```bash
 python main.py
 ```
 
-Or with uvicorn:
+Or directly:
+
 ```bash
 uvicorn main:app --host 0.0.0.0 --port 8080
 ```
 
-## API Endpoints
+Open API docs:
+
+- Swagger: `http://localhost:8080/docs`
+- Health: `http://localhost:8080/health`
+
+## API
 
 ### POST /query
-Main query endpoint for both agents.
 
-**SEO Query Example:**
+Request body:
+
+```json
+{
+  "query": "...",
+  "propertyId": "123456789" 
+}
+```
+
+Examples:
+
+SEO:
+
 ```json
 {
   "query": "Which URLs do not use HTTPS and have title tags longer than 60 characters?"
 }
 ```
 
-**Analytics Query Example:**
+GA4:
+
 ```json
 {
   "query": "Give me daily page views for the last 14 days",
@@ -70,58 +113,47 @@ Main query endpoint for both agents.
 }
 ```
 
+Mixed:
+
+```json
+{
+  "query": "From GA4, find the top 20% landing pages by page views in the last 30 days, then check in SEO data which of those pages have missing meta descriptions.",
+  "propertyId": "123456789"
+}
+```
+
+Response fields:
+
+- `answer`: plain text by default.
+- `data`: only present when the query explicitly asks for JSON/machine-readable output.
+
 ### GET /health
-Health check endpoint.
 
-### GET /agents
-List available agents and their capabilities.
+Returns service status.
 
-### GET /sheets
-List available SEO data sheets.
-
-## Project Structure
+## Project structure
 
 ```
-SEO/
-├── main.py                 # FastAPI application entry point
-├── credentials.json        # GA4 service account credentials
-├── requirements.txt        # Python dependencies
-├── .env                    # Environment configuration
+spike_hackathon/
+├── main.py
+├── credentials.json
+├── requirements.txt
+├── readme.md
+├── deploy.sh
+├── docs/
+│   └── assets/
+│       └── README.txt
 └── src/
     ├── agents/
-    │   ├── analytics_agent.py  # GA4 Analytics Agent
-    │   ├── seo_agent.py        # SEO Analysis Agent
-    │   └── base_agent.py       # Base agent classes
     ├── api/
-    │   ├── routes.py           # API endpoints
-    │   └── models.py           # Pydantic models
     ├── config/
-    │   └── settings.py         # Configuration management
     ├── core/
-    │   ├── ga4_allowlist.py    # Valid GA4 metrics/dimensions
-    │   ├── ga4_credentials.py  # GA4 credentials handler
-    │   └── ga4_parser.py       # Query to GA4 plan parser
     ├── loaders/
-    │   └── sheets_loader.py    # Google Sheets loader
     ├── orchestrator/
-    │   └── orchestrator.py     # Query routing
     └── utils/
-        ├── llm_client.py       # LLM client
-        └── logger.py           # Logging utilities
 ```
 
-## Agent Routing
+## Notes / troubleshooting
 
-The orchestrator automatically routes queries based on:
-
-1. **Analytics Agent** is selected when:
-   - `propertyId` is provided in the request
-   - Query contains analytics keywords (views, users, sessions, traffic, etc.)
-
-2. **SEO Agent** is selected when:
-   - Query contains SEO keywords (title, meta, https, 404, crawl, etc.)
-   - No `propertyId` is provided
-
-## License
-
-MIT
+- If SEO sheets aren’t listed, set `GOOGLE_SHEETS_API_KEY` and verify `GOOGLE_SHEETS_URL`.
+- If GA4 queries fail, confirm `credentials.json` exists at `CREDENTIALS_PATH` and the service account has access to the GA4 property.
